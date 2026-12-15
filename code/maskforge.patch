@@ -1,0 +1,382 @@
+--- a/crates/maskforge-core/Cargo.toml
++++ b/crates/maskforge-core/Cargo.toml
+@@ -46,6 +46,7 @@
+ serde_json = { workspace = true }
+ 
+ [features]
++probe-elision = []
+ default = []
+ # Installs a counting global allocator in the bench harness for a peak-allocation probe. Never
+ # enable it for a timing run: the allocator atomics perturb microsecond measurements.
+--- a/crates/maskforge-core/src/api.rs
++++ b/crates/maskforge-core/src/api.rs
+@@ -171,7 +171,6 @@
+         Ok(self.wrap(cached))
+     }
+ 
+-    /// Decodes and compiles a frozen MFIR wire payload (see [`crate::SchemaIR::to_wire`]).
+     pub fn compile_ir_wire(&self, wire: &[u8]) -> Result<SchemaProgram, CompileError> {
+         let cached = self.executable_cache.get_or_compile_wire(wire)?;
+         Ok(self.wrap(cached))
+@@ -585,8 +584,10 @@
+                 *matcher = Matcher::new(Arc::clone(matcher.artifact()));
+             }
+             SessionKind::Structured(session) => {
+-                let replacement = StructuredMatcher::new(Arc::clone(&session.program))
++                let mut replacement = StructuredMatcher::new(Arc::clone(&session.program))
+                     .map_err(SessionError::Structured)?;
++                #[cfg(feature = "probe-elision")]
++                replacement.elision_set_mode(session.matcher.elision_mode(), &session.vocabulary);
+                 session.matcher = replacement;
+             }
+         }
+@@ -618,6 +619,25 @@
+     #[must_use]
+     pub fn is_stopped(&self) -> bool {
+         self.lifecycle == Lifecycle::Stopped
++    }
++}
++
++#[cfg(feature = "probe-elision")]
++impl Session {
++    /// Local research switch: 0 upstream, 1 exact, 2 unchecked, 3 compatible.
++    pub fn elision_set_mode(&mut self, mode: u8) {
++        if let SessionKind::Structured(session) = &mut self.inner {
++            session.matcher.elision_set_mode(mode, &session.vocabulary);
++        }
++    }
++    /// Selected masks, retained session bytes, peak session bytes, active mode.
++    pub fn elision_info(&self) -> (usize, usize, usize, u8) {
++        match &self.inner {
++            SessionKind::Structured(session) => (session.matcher.elision_selected_masks(),
++                session.matcher.retained_session_bytes(), session.matcher.peak_session_bytes(),
++                session.matcher.elision_mode()),
++            SessionKind::Regular(_) => (0, 0, 0, 0),
++        }
+     }
+ }
+ 
+--- a/crates/maskforge-core/src/structured/canonical.rs
++++ b/crates/maskforge-core/src/structured/canonical.rs
+@@ -1808,6 +1808,20 @@
+         Ok(true)
+     }
+ 
++    /// Read-only certificate: a complete neutral string token cannot allocate or complete.
++    #[cfg(feature = "probe-elision")]
++    pub(crate) fn elision_string_probe_ready(
++        &self, builder: &CanonicalBuilder, max_bytes: usize, budget: usize, compatible: bool,
++    ) -> bool {
++        if builder.root.is_some() || builder.stack.len() != 1
++            || !matches!(builder.stack.last(), Some(BuildFrame::Str { decoder, as_key: false, .. }) if decoder.at_boundary())
++        { return false; }
++        if !compatible { return true; }
++        self.mem.live().checked_add(builder.own_mem.live()).is_some_and(|n| n <= budget)
++            && self.arena.bytes.len().checked_add(max_bytes).is_some_and(|n| n <= self.arena.bytes.capacity() && n <= u32::MAX as usize)
++            && builder.undo.len().checked_add(max_bytes).is_some_and(|n| n <= builder.undo.capacity())
++    }
++
+     /// Starts building one item's candidate value, sharing this set's arena and memory budget.
+     /// Fallible: even the builder's initial frame is a checked, bounded reservation.
+     pub(crate) fn start_item(
+--- a/crates/maskforge-core/src/structured/matcher.rs
++++ b/crates/maskforge-core/src/structured/matcher.rs
+@@ -47,6 +47,12 @@
+ }
+ 
+ struct IncrementalMatcher {
++    #[cfg(feature = "probe-elision")]
++    elision_mode: u8,
++    #[cfg(feature = "probe-elision")]
++    elision_selected_masks: usize,
++    #[cfg(feature = "probe-elision")]
++    elision_max_token_bytes: Option<usize>,
+     state: Box<StructuredState<'static>>,
+     events: Vec<TrieEvent>,
+     /// Reused by the read-only lexical prefix walk before its first semantic boundary.
+@@ -486,6 +492,12 @@
+         let backend = match &self.backend {
+             ProgramBackend::Incremental(plan) => MatcherBackend::Incremental(IncrementalMatcher {
+                 state: Box::new(StructuredState::try_new(plan.clone())?),
++                #[cfg(feature = "probe-elision")]
++                elision_mode: 0,
++                #[cfg(feature = "probe-elision")]
++                elision_selected_masks: 0,
++                #[cfg(feature = "probe-elision")]
++                elision_max_token_bytes: None,
+                 events: Vec::new(),
+                 lexical_path: Vec::new(),
+                 slice_proofs: SliceProofCache::default(),
+@@ -584,6 +596,14 @@
+ }
+ 
+ impl StructuredMatcher {
++    #[cfg(feature = "probe-elision")]
++    pub fn elision_mode(&self) -> u8 {
++        match &self.backend {
++            MatcherBackend::Incremental(inner) => inner.elision_mode,
++            #[cfg(feature = "bench-internals")]
++            _ => 0,
++        }
++    }
+     /// Returns work counters for the most recent trie-mask operation.
+     #[cfg(feature = "bench-internals")]
+     #[must_use]
+@@ -1016,6 +1036,20 @@
+     if bound.fingerprint() != vocabulary.fingerprint() {
+         return Err(missing_trie_error());
+     }
++    #[cfg(feature = "probe-elision")]
++    if incremental.elision_mode == 1 {
++        return walk_trie_mask_inner(incremental, vocabulary, bound.trie(), out, limits, &mut 0);
++    }
++    #[cfg(feature = "probe-elision")]
++    let extension = if incremental.elision_mode >= 2 {
++        elision_select_active_string(incremental, vocabulary, bound, limits)?
++    } else { (None, 0) };
++    #[cfg(feature = "probe-elision")]
++    let (selected, mut proof_work) = if extension.0.is_some() {
++        incremental.elision_selected_masks += 1;
++        extension
++    } else { select_adaptive_trie(incremental, vocabulary, limits)? };
++    #[cfg(not(feature = "probe-elision"))]
+     let (selected, mut proof_work) = select_adaptive_trie(incremental, vocabulary, limits)?;
+     if let Some(slice) = selected {
+         match slice.bounded {
+@@ -8822,3 +8856,207 @@
+         }
+     }
+ }
++
++// Fixed-revision ELISION ablation. Mode 0 is upstream adaptive, 1 complete trie,
++// 2 deliberately unchecked construction elision, 3 resource-compatible dispatch.
++#[cfg(feature = "probe-elision")]
++impl StructuredMatcher {
++    pub fn elision_set_mode(&mut self, mode: u8, _vocabulary: &VocabularyHandle) {
++        assert!(mode <= 3);
++        if let MatcherBackend::Incremental(inner) = &mut self.backend {
++            inner.elision_mode = mode;
++        }
++    }
++    pub fn elision_selected_masks(&self) -> usize {
++        match &self.backend {
++            MatcherBackend::Incremental(inner) => inner.elision_selected_masks,
++            #[cfg(feature = "bench-internals")]
++            _ => 0,
++        }
++    }
++}
++
++#[cfg(feature = "probe-elision")]
++fn elision_select_active_string<'a>(
++    incremental: &mut IncrementalMatcher, vocabulary: &'a VocabularyHandle,
++    bound: &BoundByteTrie, limits: StructuredLimits,
++) -> Result<(Option<SelectedSlice<'a>>, u64), StructuredMatcherError> {
++    let Some(catalog) = vocabulary.token_slices().map(AsRef::as_ref) else { return Ok((None, 0)); };
++    let compatible = incremental.elision_mode == 3;
++    let max_bytes = catalog.safe().max_byte_len();
++    if !incremental.state.elision_active_string_ready(max_bytes, compatible) { return Ok((None, 0)); }
++    if compatible {
++        // Full-tree upper bounds: if native work or scratch could fail, preserve its
++        // traversal/error order. No speculative reservation is performed by this path.
++        let work_bound = (bound.trie().node_count() as u64).saturating_mul(2)
++            .saturating_add(vocabulary.mask_vocab_size() as u64).saturating_add(4096);
++        // DFS includes a restore event for each ancestor. Nodes bound path depth.
++        let maximum_token_bytes = *incremental.elision_max_token_bytes.get_or_insert_with(||
++            vocabulary.iter_records().map(|(bytes, _)| bytes.len()).max().unwrap_or(0));
++        let event_bound = bound.trie().node_count().saturating_add(1)
++            .min(bound.trie().max_dfs_frontier().saturating_add(maximum_token_bytes).saturating_add(1))
++            .max(incremental.events.capacity());
++        let scratch = event_bound.saturating_mul(std::mem::size_of::<TrieEvent>());
++        if work_bound > limits.max_mask_work || scratch > limits.max_mask_scratch_bytes {
++            return Ok((None, 0));
++        }
++    }
++    let Some(residual) = incremental.state.local_slice_residual() else { return Ok((None, 0)); };
++    if residual.remaining_scalars.is_some() || max_bytes > residual.remaining_document_bytes {
++        return Ok((None, 0));
++    }
++    let (Some(engine), Some(state)) = (residual.engine, residual.pattern_state) else { return Ok((None, 0)); };
++    let key = SliceProofKey { vocabulary: vocabulary.fingerprint(), node: residual.node, state,
++        body_prefix: false, reject_invalid: false };
++    let (proved, work) = if let Some(proved) = incremental.slice_proofs.get(key) { (proved, 0) }
++    else {
++        let result = safe_slice_subsumes(engine, state, catalog.safe().filtered_trie(), limits);
++        incremental.slice_proofs.insert(key, result.0, limits.max_slice_cache_bytes);
++        result
++    };
++    if compatible && work > 4096 { return Ok((None, 0)); }
++    Ok((proved.then_some(SelectedSlice { catalog, bounded: None, body_prefix: false,
++        reject_invalid: false, candidate: None }), work))
++}
++
++#[cfg(all(test, feature = "probe-elision"))]
++mod elision_ablation_tests {
++    use super::*;
++    use crate::frontend::schema_to_ir;
++    use crate::index::TrieCache;
++    use crate::ir::CompileOptions;
++    use crate::vocab::build_vocabulary;
++    use rustc_hash::FxHashMap;
++
++    fn vocabulary() -> VocabularyHandle {
++        let mut rows = FxHashMap::default();
++        for byte in 0u16..=255 { rows.insert(vec![byte as u8], vec![byte as u32]); }
++        for (index, bytes) in [b"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz".as_slice(),
++            b"ab", b"ab\"", b"\"a\",\"", b"\\u0061", b"\xc3\xa9", b"\xf0\x9f\x98\x80", b"ab\"]"].iter().enumerate() {
++            rows.insert(bytes.to_vec(), vec![256 + index as u32]);
++        }
++        VocabularyHandle::new(Arc::new(build_vocabulary(512, rows).unwrap())).unwrap()
++    }
++
++    fn compile(schema: &str, limits: StructuredLimits) -> Arc<StructuredProgram> {
++        StructuredProgram::compile_with_limits(Arc::new(schema_to_ir(schema, CompileOptions::default()).unwrap()), limits).unwrap()
++    }
++
++    fn compare(a: &mut StructuredMatcher, b: &mut StructuredMatcher, v: &VocabularyHandle, t: &BoundByteTrie, label: &str) -> bool {
++        let mut x = vec![0x55; v.mask_vocab_size().div_ceil(32)*4];
++        let mut y = vec![0xaa; x.len()];
++        let ra = a.write_mask_le_bytes_into(v, Some(t), &mut x);
++        let rb = b.write_mask_le_bytes_into(v, Some(t), &mut y);
++        assert_eq!(ra, rb, "typed error {label}");
++        assert_eq!(x, y, "all bits/output clearing {label}");
++        if ra.is_err() { assert!(x.iter().all(|b| *b == 0), "clear {label}"); }
++        assert_eq!((a.is_accepting(),a.is_dead(),a.retained_session_bytes()),
++                   (b.is_accepting(),b.is_dead(),b.retained_session_bytes()), "state {label}");
++        ra.is_ok()
++    }
++
++    #[test]
++    fn elision_semantic_boundaries_and_atomic_continuations() {
++        let v = vocabulary(); let t = TrieCache::new().bind(&v).unwrap();
++        let cases = [
++            (r#"{"type":"array","uniqueItems":true,"items":{"type":"string"}}"#, "[\"é\\u0061😀\",\"z\"]"),
++            (r#"{"type":"array","uniqueItems":true,"items":{"type":"string","maxLength":4}}"#, "[\"é😀\",\"ab\"]"),
++            (r#"{"type":"array","uniqueItems":true,"items":{"type":"string","pattern":"^[a-z]*$"}}"#, "[\"abc\",\"z\"]"),
++            (r#"{"type":"array","uniqueItems":true,"contains":{"const":"a"},"minContains":1,"maxContains":1,"items":{"type":"string"}}"#, "[\"b\",\"a\"]"),
++            (r#"{"type":"array","uniqueItems":true,"items":{"type":"object","properties":{"x":{"type":"string"}},"required":["x"],"additionalProperties":false}}"#, "[{\"x\":\"é\"},{\"x\":\"z\"}]"),
++            (r#"{"type":"array","uniqueItems":true,"items":{"type":"string"}}"#, "[]"),
++            (r#"{"type":"array","uniqueItems":true,"items":{"type":"string"}}"#, "[\"\"]"),
++        ];
++        let mut checks = 0; let mut selected = 0;
++        for (schema, text) in cases {
++            let p = compile(schema, StructuredLimits::default());
++            let mut a=p.new_matcher().unwrap(); let mut b=p.new_matcher().unwrap(); b.elision_set_mode(3, &v);
++            for byte in text.bytes() {
++                for _ in 0..2 { compare(&mut a,&mut b,&v,&t,text); checks+=1; }
++                let left=a.advance(&[byte]); let right=b.advance(&[byte]);
++                assert_eq!(left,right,"byte advance {text}"); assert!(left.unwrap());
++                assert_eq!(a.retained_session_bytes(),b.retained_session_bytes());
++            }
++            assert!(a.eos_legal() && b.eos_legal());
++            compare(&mut a,&mut b,&v,&t,"EOS"); checks+=1;
++            selected += b.elision_selected_masks();
++        }
++        // Explicit rollback of a token that rejects only after a long accepted body.
++        let schema=r#"{"type":"array","uniqueItems":true,"items":{"type":"string"}}"#;
++        let p=compile(schema,StructuredLimits::default());
++        let mut a=p.new_matcher().unwrap(); let mut b=p.new_matcher().unwrap(); b.elision_set_mode(3,&v);
++        assert!(a.advance(br#"["a",""#).unwrap()); assert!(b.advance(br#"["a",""#).unwrap());
++        compare(&mut a,&mut b,&v,&t,"pre duplicate");
++        assert_eq!(a.advance(br#"\u0061"]"#),Ok(false));
++        assert_eq!(b.advance(br#"\u0061"]"#),Ok(false));
++        compare(&mut a,&mut b,&v,&t,"post rejected decoded duplicate");
++        assert!(a.advance(br#"b"]"#).unwrap()); assert!(b.advance(br#"b"]"#).unwrap());
++        compare(&mut a,&mut b,&v,&t,"alternate continuation");
++        assert!(selected>0,"the safe arm must really execute, not vacuously fall back");
++        println!("ELISION semantic checks={checks} selected_masks={selected}");
++    }
++
++    #[test]
++    fn elision_resource_matrix_preserves_errors_and_clears_output() {
++        let v=vocabulary(); let t=TrieCache::new().bind(&v).unwrap();
++        let schema=r#"{"type":"array","uniqueItems":true,"items":{"type":"string"}}"#;
++        let mut settings=vec![];
++        for limit in [0,1,2,3,8,16,32,64,128,512,4096,32768] {
++            for kind in 0..6 { settings.push((kind,limit)); }
++        }
++        let mut checks=0; let mut errors=0;
++        for (kind,limit) in settings {
++            let mut l=StructuredLimits::default();
++            match kind {0=>l.max_document_bytes=limit,1=>l.max_undo_entries=limit,
++                2=>l.max_unique_canonical_bytes=limit,3=>l.max_session_bytes=limit,
++                4=>l.max_mask_work=limit as u64,5=>l.max_mask_scratch_bytes=limit,_=>unreachable!()}
++            let p=compile(schema,l);
++            let left=p.new_matcher(); let right=p.new_matcher();
++            assert_eq!(left.as_ref().err(),right.as_ref().err());
++            let (Ok(mut a),Ok(mut b))=(left,right) else {continue}; b.elision_set_mode(3,&v);
++            for (step,byte) in b"[\"abc\",\"z\"]".iter().enumerate() {
++                if !compare(&mut a,&mut b,&v,&t,&format!("{kind}:{limit}:{step}")) {errors+=1;}
++                checks+=1;
++                let ra=a.advance(&[*byte]);let rb=b.advance(&[*byte]);assert_eq!(ra,rb,"advance budget {kind}:{limit}:{step}");
++                if ra!=Ok(true){break;}
++            }
++        }
++        assert!(errors>0);
++        println!("ELISION resource checks={checks} error_checks={errors}");
++    }
++
++    #[test]
++    fn elision_unchecked_negative_control_and_canonical_thresholds() {
++        let rows=FxHashMap::from_iter([(b"abcdefghijklmnopqrstuvwxyz".to_vec(),vec![0])]);
++        let v=VocabularyHandle::new(Arc::new(build_vocabulary(1,rows).unwrap())).unwrap();
++        let t=TrieCache::new().bind(&v).unwrap();
++        let schema=r#"{"type":"array","uniqueItems":true,"items":{"type":"string"}}"#;
++        let p=compile(schema,StructuredLimits::default());
++        let mut arms:Vec<_>=(0..4).map(|mode|{let mut m=p.new_matcher().unwrap();m.elision_set_mode(mode,&v);
++            assert!(m.advance(br#"["a"#).unwrap());
++            let MatcherBackend::Incremental(inner)=&mut m.backend else {unreachable!()};
++            inner.state.set_unique_canonical_limit_for_test(1);m}).collect();
++        let mut results=vec![];
++        for m in &mut arms {let mut out=vec![0xaa;4];let result=m.write_mask_le_bytes_into(&v,Some(&t),&mut out);results.push((result,out));}
++        assert!(results[0].0.is_err()); assert!(results[2].0.is_ok());
++        assert_ne!(results[0],results[2],"unchecked must expose the missing resource guard");
++        assert_eq!(results[0],results[3]);
++        // Find the actual smallest canonical cap that admits the native next mask,
++        // then exercise both its boundary and boundary minus one.
++        let outcome=|cap:usize,mode:u8| {
++            let mut m=p.new_matcher().unwrap();m.elision_set_mode(mode,&v);assert!(m.advance(br#"["a"#).unwrap());
++            let MatcherBackend::Incremental(inner)=&mut m.backend else {unreachable!()};
++            inner.state.set_unique_canonical_limit_for_test(cap);
++            let mut out=vec![0xaa;4];let result=m.write_mask_le_bytes_into(&v,Some(&t),&mut out);
++            (result,out,m)
++        };
++        let(mut lo,mut hi)=(1,1<<20);
++        while lo<hi {let mid=(lo+hi)/2;if outcome(mid,0).0.is_ok(){hi=mid;}else{lo=mid+1;}}
++        for cap in [lo-1,lo] {
++            let (a,x,mut am)=outcome(cap,0);let(b,y,mut bm)=outcome(cap,3);
++            assert_eq!(a,b);assert_eq!(x,y);assert_eq!(a.is_ok(),cap==lo);
++            assert_eq!(am.advance(br#"b"]"#),bm.advance(br#"b"]"#),"subsequent seal at {cap}");
++        }
++        println!("ELISION unchecked negative control detected; canonical mask threshold={lo}");
++    }
++}
+--- a/crates/maskforge-core/src/structured/state.rs
++++ b/crates/maskforge-core/src/structured/state.rs
+@@ -4828,6 +4828,26 @@
+         SliceCertificate::AllNoBoundary
+     }
+ 
++    /// Narrow completion-free observer proof. No parent observers are bypassed.
++    #[cfg(feature = "probe-elision")]
++    pub(crate) fn elision_active_string_ready(&self, max_bytes: usize, compatible: bool) -> bool {
++        if self.dead || self.root_closed || self.frames.len() != 2 { return false; }
++        let [Frame::Array(array), Frame::Regular { .. }] = self.frames.as_slice() else { return false; };
++        let Some(item) = &array.item else { return false; };
++        if !matches!(item.contains, ContainsCandidate::None) { return false; }
++        let Some(builder) = &item.builder else { return false; };
++        let Some(set) = array.canonical_ref() else { return false; };
++        if !set.elision_string_probe_ready(builder, max_bytes, self.limits.max_unique_canonical_bytes, compatible) {
++            return false;
++        }
++        if !compatible { return true; }
++        // One parser undo plus one canonical-builder mark per interior byte.
++        self.document_bytes.checked_add(max_bytes).is_some_and(|n| n <= self.limits.max_document_bytes)
++            && max_bytes.checked_mul(2).and_then(|n| self.undo.len().checked_add(n))
++                .is_some_and(|n| n <= self.undo.capacity() && n <= self.limits.max_undo_entries)
++            && self.retained_bytes() <= self.limits.max_session_bytes
++    }
++
+     pub(crate) fn local_slice_residual(&self) -> Option<LocalSliceResidual<'_>> {
+         if self.dead || self.root_closed {
+             return None;

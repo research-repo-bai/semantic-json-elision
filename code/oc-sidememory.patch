@@ -1,0 +1,680 @@
+--- a/crates/core/Cargo.toml
++++ b/crates/core/Cargo.toml
+@@ -34,6 +34,8 @@
+ hf-hub = { version = "=0.4.1", features = ["ureq", "rustls-tls"], default-features = false, optional = true }
+ 
+ [features]
++probe-counters = []
++paired-hash-state = []
+ default = ["huggingface-hub"]
+ huggingface-hub = ["hf-hub", "tokenizers/http", "tokenizers/rustls-tls"]
+ hugginface-hub = ["huggingface-hub"]
+--- a/crates/core/src/json_schema/compile.rs
++++ b/crates/core/src/json_schema/compile.rs
+@@ -46,6 +46,8 @@
+ 
+ #[derive(Debug)]
+ pub struct CompiledSchema {
++    pub(crate) elision_sorted_rows: std::sync::Mutex<std::collections::HashMap<u32, std::sync::Arc<[usize]>>>,
++    pub(crate) elision_branch_rows: std::sync::Mutex<std::collections::HashMap<u32, std::sync::Arc<crate::sidememory::simulation::BranchLcpPlan>>>,
+     index: Index,
+     memory_plan: MemoryPlan,
+     token_table: TokenTable,
+@@ -56,6 +58,17 @@
+ }
+ 
+ impl CompiledSchema {
++    pub fn clear_mask_row_caches(&self) {
++        self.elision_sorted_rows.lock().unwrap().clear();
++        self.elision_branch_rows.lock().unwrap().clear();
++    }
++    pub fn mask_row_cache_payload(&self) -> (usize, usize, usize) {
++        let order = self.elision_sorted_rows.lock().unwrap();
++        let branches = self.elision_branch_rows.lock().unwrap();
++        let bytes = order.values().map(|o|o.len()*std::mem::size_of::<usize>()).sum::<usize>()
++            + branches.values().map(|p|p.payload_bytes()).sum::<usize>();
++        (order.len(), branches.len(), bytes)
++    }
+     pub fn index(&self) -> &Index {
+         &self.index
+     }
+@@ -122,6 +135,8 @@
+         }
+     })?;
+     Ok(CompiledSchema {
++        elision_sorted_rows: std::sync::Mutex::new(std::collections::HashMap::new()),
++        elision_branch_rows: std::sync::Mutex::new(std::collections::HashMap::new()),
+         index,
+         memory_plan,
+         token_table,
+--- a/crates/core/src/sidememory/cursor.rs
++++ b/crates/core/src/sidememory/cursor.rs
+@@ -143,6 +143,8 @@
+     }
+ 
+     fn push(&mut self, undo: CursorUndo) -> Result<(), CursorError> {
++#[cfg(feature = "probe-counters")] super::diagnostics::add(|s| { s.cursor_undo_records+=1; });
++
+         let requested = self
+             .undo
+             .len()
+@@ -342,6 +344,7 @@
+         if self.terminated {
+             return Err(CursorError::AlreadyTerminated);
+         }
++        #[cfg(feature = "probe-counters")] super::diagnostics::add(|s| { s.native_cursor_bytes+=1; });
+         journal.preflight(16)?;
+         journal.push(CursorUndo::RestoreCore {
+             mode: self.mode.clone(),
+@@ -1065,6 +1068,15 @@
+     }
+ 
+     fn push_partial(&mut self, byte: u8, journal: &mut CursorJournal) -> Result<(), CursorError> {
++#[cfg(feature = "probe-counters")] super::diagnostics::add(|s| { s.pending_bytes_appended+=1;
++ let context=match &self.mode {
++  CursorMode::InString(c)|CursorMode::AfterBackslash(c)=>Some(*c),
++  CursorMode::InUnicodeEscape{context,..}|CursorMode::WaitingLowSurrogate{context,..}=>Some(*context),
++  _=>None,
++ };
++ if let Some(context)=context {s.string_bytes_appended+=1;match context{StringContext::Key=>s.key_bytes_appended+=1,StringContext::Value=>s.value_bytes_appended+=1,}}
++ });
++
+         if self.partial.len() >= self.limits.max_value_bytes {
+             return Err(CursorError::ValueLimit {
+                 limit: self.limits.max_value_bytes,
+@@ -1255,3 +1267,57 @@
+     }
+     Ok(())
+ }
++impl JsonCursor {
++    /// Speculative only: proves native execution can emit no JsonEvent or deny.
++    /// Real advance still materializes pending bytes with the original backend.
++    pub(crate) fn plain_string_probe_is_event_free(
++        &mut self,
++        bytes: &[u8],
++        journal: &CursorJournal,
++    ) -> Result<bool, CursorError> {
++        #[cfg(feature = "probe-counters")] super::diagnostics::add(|s| s.certificate_attempts+=1);
++        if self.terminated || !matches!(self.mode, CursorMode::InString(_)) || self.utf8.expected_continuations != 0 {
++            #[cfg(feature = "probe-counters")] super::diagnostics::add(|s| s.reject_context+=1);
++            return Ok(false);
++        }
++        if bytes.iter().any(|&b| b < 0x20 || b == b'"' || b == b'\\') {
++            #[cfg(feature = "probe-counters")] super::diagnostics::add(|s| s.reject_lexical+=1);
++            return Ok(false);
++        }
++        if std::str::from_utf8(bytes).is_err() {
++            #[cfg(feature = "probe-counters")] super::diagnostics::add(|s| s.reject_utf8+=1);
++            return Ok(false);
++        }
++        let n = bytes.len();
++        if self.byte_offset.checked_add(n).is_none()
++            || self.partial.len().checked_add(n).is_none_or(|end| end > self.limits.max_value_bytes)
++        {
++#[cfg(feature = "probe-counters")] super::diagnostics::add(|s| { s.reject_value_or_offset+=1; });
++            return Ok(false);
++        }
++        if n == 0 {
++#[cfg(feature = "probe-counters")] super::diagnostics::add(|s| { s.certificate_hits+=1; });
++return Ok(true); }
++        // Native preflight(16) precedes each byte's two actual undo records.
++        let room = n.checked_sub(1).and_then(|x| x.checked_mul(2))
++            .and_then(|x| x.checked_add(16))
++            .and_then(|x| x.checked_add(journal.undo.len()))
++            .is_some_and(|needed| needed <= journal.max_records);
++        if !room {
++#[cfg(feature = "probe-counters")] super::diagnostics::add(|s| { s.reject_journal+=1; });
++return Ok(false); }
++        // Preserve stock probe capacity growth: later committed seals charge it.
++        // Physical allocator failure timing equivalence is not claimed.
++        #[cfg(feature = "probe-counters")] let reserve_start=std::time::Instant::now();
++        #[cfg(feature = "probe-counters")] let old_capacity=self.partial.capacity();
++        self.partial.try_reserve_exact(n).map_err(|_| CursorError::Allocation)?;
++        #[cfg(feature = "probe-counters")] super::diagnostics::add(|s| { s.reserve_calls+=1; s.reserve_growth_bytes+=(self.partial.capacity()-old_capacity) as u64; s.reserve_observed_ns+=reserve_start.elapsed().as_nanos() as u64; s.certificate_hits+=1; s.elided_candidate_bytes+=n as u64; if matches!(self.mode,CursorMode::InString(StringContext::Key)){s.key_certificate_hits+=1; s.key_elided_bytes+=n as u64;} else {s.value_certificate_hits+=1;s.value_elided_bytes+=n as u64;} });
++
++        Ok(true)
++    }
++
++    pub(crate) fn event_free_string_context(&self) -> bool {
++        !self.terminated && matches!(self.mode, CursorMode::InString(_))
++            && self.utf8.expected_continuations == 0
++    }
++}
+--- /dev/null
++++ b/crates/core/src/sidememory/diagnostics.rs
+@@ -0,0 +1,18 @@
++use std::cell::RefCell;
++#[derive(Default,Clone,serde::Serialize)]
++pub struct Stats {
++ pub selected_masks:u64, pub fallback_masks:u64, pub certificate_attempts:u64,
++ pub certificate_hits:u64, pub elided_candidate_bytes:u64,
++ pub key_certificate_hits:u64, pub value_certificate_hits:u64,
++ pub key_elided_bytes:u64, pub value_elided_bytes:u64,
++ pub reject_context:u64, pub reject_lexical:u64, pub reject_utf8:u64,
++ pub reject_value_or_offset:u64, pub reject_journal:u64,
++ pub reserve_calls:u64, pub reserve_growth_bytes:u64, pub reserve_observed_ns:u64,
++ pub native_cursor_bytes:u64, pub pending_bytes_appended:u64,
++ pub string_bytes_appended:u64, pub key_bytes_appended:u64, pub value_bytes_appended:u64,
++ pub cursor_undo_records:u64, pub semantic_events:u64,
++}
++thread_local! {static STATS:RefCell<Stats>=RefCell::new(Stats::default());}
++pub fn add(f:impl FnOnce(&mut Stats)){STATS.with(|s|f(&mut s.borrow_mut()));}
++pub fn reset(){STATS.with(|s|*s.borrow_mut()=Stats::default());}
++pub fn snapshot()->Stats{STATS.with(|s|s.borrow().clone())}
+--- a/crates/core/src/sidememory/guide.rs
++++ b/crates/core/src/sidememory/guide.rs
+@@ -181,6 +181,20 @@
+     }
+ 
+     pub fn allowed_tokens(&mut self) -> Result<Vec<TokenId>, GuideError> {
++        self.allowed_tokens_impl(0)
++    }
++
++    /// Exact OC-contract integration of a conventional sorted-LCP traversal.
++    /// Research prototype: not independently compiled or executed by its author.
++    pub fn allowed_tokens_shared_prefixes(&mut self) -> Result<Vec<TokenId>, GuideError> {
++        self.allowed_tokens_impl(1)
++    }
++
++    pub fn allowed_tokens_radix(&mut self) -> Result<Vec<TokenId>, GuideError> {
++        self.allowed_tokens_impl(2)
++    }
++
++    fn allowed_tokens_impl(&mut self, shared: u8) -> Result<Vec<TokenId>, GuideError> {
+         if self.state.lifecycle == Lifecycle::Terminated {
+             return Ok(Vec::new());
+         }
+@@ -205,12 +219,16 @@
+         }
+         self.scratch.equality_checks = 0;
+         self.scratch.equality_limit = Some(self.limits.max_equality_checks_per_mask);
+-        let result = self.filter_candidates(candidates);
++        let result = if shared != 0 {
++            super::simulation::filter_shared_prefixes(self, candidates, shared == 2)
++        } else {
++            self.filter_candidates(candidates)
++        };
+         self.scratch.equality_limit = None;
+         result
+     }
+ 
+-    fn filter_candidates(&mut self, candidates: Vec<TokenId>) -> Result<Vec<TokenId>, GuideError> {
++    pub(crate) fn filter_candidates(&mut self, candidates: Vec<TokenId>) -> Result<Vec<TokenId>, GuideError> {
+         let mut allowed = Vec::new();
+         allowed
+             .try_reserve(candidates.len())
+@@ -343,6 +361,20 @@
+         self.ledger.retained_rollback_bytes
+     }
+ 
++    /// Local diagnostic observer; does not mutate state or change mask behavior.
++    pub fn elision_retention_parts(&self) -> (usize, usize, usize, usize) {
++        (self.cursor_journal.retained_bytes_from(0).unwrap(),
++         self.router_journal.retained_bytes_from(0).unwrap(),
++         self.semantic_journal.retained_bytes_from(0).unwrap(),
++         self.rollback.len() * std::mem::size_of::<TokenMark>())
++    }
++
++    /// Pair both production RandomState objects across correctness arms only.
++    #[cfg(feature = "paired-hash-state")]
++    pub fn elision_reset_paired_hashers() {
++        super::history::elision_reset_paired_hashers();
++    }
++
+     #[cfg(debug_assertions)]
+     #[doc(hidden)]
+     pub fn inject_failure_once(&mut self, point: FailurePoint) {
+@@ -677,3 +709,81 @@
+     #[error("guide is poisoned: {cause}")]
+     Poisoned { cause: Box<str> },
+ }
++impl Guide {
++    pub fn allowed_tokens_event_free_adaptive(&mut self) -> Result<Vec<TokenId>, GuideError> {
++        if self.state.cursor.event_free_string_context() {
++#[cfg(feature = "probe-counters")] super::diagnostics::add(|s| { s.selected_masks+=1; });
++
++            self.allowed_tokens_event_free()
++        } else {
++            #[cfg(feature = "probe-counters")] super::diagnostics::add(|s| { s.fallback_masks+=1; });
++            // Without the event-free certificate, preserve stock's probe order
++            // and its history-table capacity/tombstone effects exactly. A plain
++            // LCP traversal has the same masks but may retain different tables.
++            self.allowed_tokens()
++        }
++    }
++
++    pub fn allowed_tokens_event_free(&mut self) -> Result<Vec<TokenId>, GuideError> {
++        #[cfg(debug_assertions)]
++        if self.scratch.failure.is_some() { return self.allowed_tokens(); }
++        if self.state.lifecycle == Lifecycle::Terminated { return Ok(Vec::new()); }
++        self.require_active("allowed_tokens")?;
++        let candidates = self.compiled.index().allowed_tokens(&self.state.dfa_state)
++            .ok_or(GuideError::InternalInvariant { context: "DFA state has no candidate row".into() })?;
++        if candidates.len() > self.limits.max_candidates_per_mask {
++            return Err(ResourceError::LimitExceeded {
++                limit_name: "max_candidates_per_mask",
++                limit_value: self.limits.max_candidates_per_mask,
++                requested: candidates.len(),
++            }.into());
++        }
++        if self.compiled.memory_plan().is_empty() { return Ok(candidates); }
++        self.scratch.equality_checks = 0;
++        self.scratch.equality_limit = Some(self.limits.max_equality_checks_per_mask);
++        let result = self.filter_candidates_event_free(candidates);
++        self.scratch.equality_limit = None;
++        result
++    }
++
++    fn filter_candidates_event_free(&mut self, candidates: Vec<TokenId>) -> Result<Vec<TokenId>, GuideError> {
++        let compiled = self.compiled.clone(); // immutable Arc, not guide/state copy
++        let eos = compiled.token_table().eos_token_id();
++        let mut allowed = Vec::new();
++        allowed.try_reserve(candidates.len()).map_err(|_| ResourceError::Allocation {
++            context: "allowed tokens", requested: candidates.len(),
++        })?;
++        let mut total_bytes = 0_usize;
++        for token in candidates {
++            #[cfg(debug_assertions)]
++            self.fail_if(FailurePoint::DuringMask)?;
++            let mut event_free = false;
++            if token != eos {
++                let bytes = compiled.token_table().get(token)?.bytes();
++                total_bytes = total_bytes.checked_add(bytes.len()).ok_or(ResourceError::ArithmeticOverflow {
++                    context: "candidate bytes",
++                })?;
++                if total_bytes > self.limits.max_candidate_bytes_per_mask {
++                    return Err(ResourceError::LimitExceeded {
++                        limit_name: "max_candidate_bytes_per_mask",
++                        limit_value: self.limits.max_candidate_bytes_per_mask,
++                        requested: total_bytes,
++                    }.into());
++                }
++                // The index row is for exactly this root DFA state; leaf validity
++                // is already established. Any boundary/uncertain path is native.
++                event_free = self.state.cursor.plain_string_probe_is_event_free(bytes, &self.cursor_journal)?;
++            }
++            if event_free {
++                self.bump_revision()?; // one native probe's visible revision effect
++                allowed.push(token);
++            } else if self.probe(token)? == ProbeDecision::Allow {
++                allowed.push(token);
++            }
++        }
++        Ok(allowed)
++    }
++}
++
++#[cfg(feature="probe-counters")]
++impl Guide {pub fn elision_diagnostic_context(&self)->&'static str{use super::cursor::{CursorMode,StringContext};match self.state.cursor.snapshot().mode{CursorMode::InString(StringContext::Key)=>"key",CursorMode::InString(StringContext::Value)=>"value",_=>"boundary"}}}
+--- a/crates/core/src/sidememory/history.rs
++++ b/crates/core/src/sidememory/history.rs
+@@ -11,6 +11,18 @@
+ use super::scope::FrameId;
+ use super::value::CanonicalId;
+ 
++// Correctness harness only: compare equal randomized initial states. Production
++// builds retain independent RandomState::new() exactly as upstream.
++#[cfg(feature = "paired-hash-state")]
++thread_local! {
++    static ELISION_PAIRED_HASHERS: std::cell::RefCell<Option<(RandomState, RandomState)>> = const { std::cell::RefCell::new(None) };
++}
++
++#[cfg(feature = "paired-hash-state")]
++pub(crate) fn elision_reset_paired_hashers() {
++    ELISION_PAIRED_HASHERS.with(|slot| *slot.borrow_mut() = Some((RandomState::new(), RandomState::new())));
++}
++
+ #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+ pub struct HistoryKey {
+     pub frame: FrameId,
+@@ -38,6 +50,10 @@
+ 
+ impl Default for CanonicalSet<RandomState> {
+     fn default() -> Self {
++        #[cfg(feature = "paired-hash-state")]
++        if let Some((hash_builder, bucket_builder)) = ELISION_PAIRED_HASHERS.with(|slot| slot.borrow().clone()) {
++            return Self { hash_builder, buckets: HashMap::with_hasher(bucket_builder), len: 0 };
++        }
+         Self {
+             hash_builder: RandomState::new(),
+             buckets: HashMap::new(),
+--- a/crates/core/src/sidememory/mod.rs
++++ b/crates/core/src/sidememory/mod.rs
+@@ -1,3 +1,5 @@
++#[cfg(feature = "probe-counters")]
++pub mod diagnostics;
+ pub mod canonical;
+ mod constraints;
+ pub mod counter;
+@@ -18,7 +20,7 @@
+ pub mod rollback;
+ pub mod router;
+ pub mod scope;
+-mod simulation;
++pub(crate) mod simulation;
+ pub mod state;
+ pub mod token_table;
+ pub mod value;
+--- a/crates/core/src/sidememory/simulation.rs
++++ b/crates/core/src/sidememory/simulation.rs
+@@ -240,6 +240,7 @@
+     context: &mut EventContext<'_>,
+     event: JsonEvent,
+ ) -> Result<Option<SemanticViolation>, GuideError> {
++#[cfg(feature = "probe-counters")] super::diagnostics::add(|s| { s.semantic_events+=1; });
+     let EventContext {
+         compiled,
+         imports,
+@@ -522,3 +523,312 @@
+     }
+     Ok(())
+ }
++// Conventional sorted-LCP traversal; OC-specific logical limits/error fallback.
++
++fn batch_reserved<T>(length: usize) -> Result<Vec<T>, GuideError> {
++    let mut values = Vec::new();
++    values.try_reserve_exact(length).map_err(|_| {
++        super::limits::ResourceError::Allocation {
++            context: "candidate prefix scratch",
++            requested: length,
++        }
++    })?;
++    Ok(values)
++}
++
++// Same cursor and event dispatcher as run_transition; no DFA/token finalization.
++// Once parity is established, factor this wiring into run_transition too.
++fn batch_semantic_byte(guide: &mut Guide, byte: u8) -> Result<ProbeDecision, GuideError> {
++    let Guide {
++        compiled, imports, state, cursor_journal, semantic_journal,
++        router_journal, limits, scratch, ..
++    } = guide;
++    let GuideScratch {
++        events, equality, equality_checks, equality_limit, predicate,
++        #[cfg(debug_assertions)]
++        failure,
++        ..
++    } = scratch;
++    events.clear();
++    #[cfg(debug_assertions)]
++    inject_failure(failure, FailurePoint::BeforeCursorMutation)?;
++    state.cursor.feed_byte_into(byte, events, cursor_journal)?;
++    #[cfg(debug_assertions)]
++    inject_failure(failure, FailurePoint::AfterCursorMutation)?;
++    let mut context = EventContext {
++        compiled: compiled.as_ref(), imports: imports.as_deref(), state,
++        router_journal, semantic_journal, limits, equality, equality_checks,
++        equality_limit: *equality_limit, predicate,
++        #[cfg(debug_assertions)]
++        failure,
++    };
++    Ok(match process_pending_events(&mut context, events)? {
++        Some(violation) => ProbeDecision::Deny(violation),
++        None => ProbeDecision::Allow,
++    })
++}
++
++// Result includes the logical per-original-candidate equality bill, not only
++// the smaller number of physical comparisons performed by prefix sharing.
++fn batch_lcp_attempt(
++    guide: &mut Guide,
++    candidates: &[TokenId],
++    branch: bool,
++) -> Result<(Vec<TokenId>, usize), GuideError> {
++    let compiled = guide.compiled.clone(); // Arc only; token bytes are borrowed.
++    let eos = compiled.token_table().eos_token_id();
++    let root = guide.mark();
++    let mut rows = batch_reserved(candidates.len())?;
++    let mut eos_rows = batch_reserved(candidates.len())?;
++    let mut total_bytes = 0_usize;
++    let mut max_length = 0_usize;
++    for (position, &token) in candidates.iter().enumerate() {
++        // Always validate leaves against the original root DFA state.
++        validate_token(guide, token)?;
++        if token == eos {
++            eos_rows.push(position);
++        } else {
++            let bytes = compiled.token_table().get(token)?.bytes();
++            total_bytes = total_bytes.checked_add(bytes.len()).ok_or(
++                super::limits::ResourceError::ArithmeticOverflow {
++                    context: "candidate bytes",
++                },
++            )?;
++            if total_bytes > guide.limits.max_candidate_bytes_per_mask {
++                return Err(super::limits::ResourceError::LimitExceeded {
++                    limit_name: "max_candidate_bytes_per_mask",
++                    limit_value: guide.limits.max_candidate_bytes_per_mask,
++                    requested: total_bytes,
++                }.into());
++            }
++            max_length = max_length.max(bytes.len());
++            rows.push((position, bytes));
++        }
++    }
++    // Conventional one-row cache: fixed immutable DFA row and candidate order.
++    // Kept as a strong ordinary control, with cold build/storage reported.
++    let state_id = guide.state_id();
++    let cached = compiled.elision_sorted_rows.lock().unwrap().get(&state_id).cloned();
++    let order = match cached {
++        Some(order) => order,
++        _ => {
++            let mut order = batch_reserved(rows.len())?;
++            order.extend(0..rows.len());
++            order.sort_unstable_by(|&a, &b| rows[a].1.cmp(rows[b].1).then(rows[a].0.cmp(&rows[b].0)));
++            let order: std::sync::Arc<[usize]> = order.into();
++            compiled.elision_sorted_rows.lock().unwrap().insert(state_id, order.clone());
++            order
++        }
++    };
++    let mut allowed = batch_reserved(candidates.len())?;
++    allowed.resize(candidates.len(), false);
++    let mut charges = batch_reserved(candidates.len())?;
++    charges.resize(candidates.len(), 0_usize);
++    if branch {
++        let cached = compiled.elision_branch_rows.lock().unwrap().get(&state_id).cloned();
++        let plan = match cached {
++            Some(plan) => plan,
++            _ => {
++                let plan = std::sync::Arc::new(BranchLcpPlan::build(&rows, order.clone())?);
++                compiled.elision_branch_rows.lock().unwrap().insert(state_id, plan.clone());
++                plan
++            }
++        };
++        plan.walk(guide, &rows, &mut allowed, &mut charges)?;
++    } else {
++    let depth = max_length.checked_add(1).ok_or(
++        super::limits::ResourceError::ArithmeticOverflow {
++            context: "candidate prefix depth",
++        },
++    )?;
++    let mut marks = batch_reserved(depth)?;
++    marks.push((root, 0_usize));
++    let mut previous: &[u8] = &[];
++    let mut denied_at: Option<usize> = None;
++    for &row_index in order.iter() {
++        let (position, bytes) = rows[row_index];
++        let common = previous.iter().zip(bytes).take_while(|(a, b)| a == b)
++            .count().min(marks.len() - 1);
++        let (mark, checks) = marks[common];
++        guide.restore(mark)?;
++        guide.scratch.equality_checks = checks;
++        marks.truncate(common + 1);
++        denied_at = denied_at.filter(|depth| *depth <= common);
++        if denied_at.is_none() {
++            for (offset, &byte) in bytes.iter().enumerate().skip(common) {
++                let decision = batch_semantic_byte(guide, byte)?;
++                marks.push((guide.mark(), guide.scratch.equality_checks));
++                if matches!(decision, ProbeDecision::Deny(_)) {
++                    denied_at = Some(offset + 1);
++                    break;
++                }
++            }
++        }
++        allowed[position] = denied_at.is_none();
++        charges[position] = guide.scratch.equality_checks;
++        previous = bytes;
++    }
++    }
++    // EOS retains the original native completion path, separately from bytes.
++    for position in eos_rows {
++        guide.restore(root)?;
++        guide.scratch.equality_checks = 0;
++        allowed[position] = matches!(transition_uncommitted(guide, eos)?, ProbeDecision::Allow);
++        charges[position] = guide.scratch.equality_checks;
++    }
++    let logical_checks = charges.iter().try_fold(0_usize, |sum, &charge| {
++        sum.checked_add(charge).ok_or(super::limits::ResourceError::ArithmeticOverflow {
++            context: "mask equality checks",
++        })
++    })?;
++    let mut output = batch_reserved(candidates.len())?;
++    for (&token, allowed) in candidates.iter().zip(allowed) {
++        if allowed { output.push(token); }
++    }
++    Ok((output, logical_checks))
++}
++
++pub(crate) fn filter_shared_prefixes(
++    guide: &mut Guide,
++    candidates: Vec<TokenId>,
++    branch: bool,
++) -> Result<Vec<TokenId>, GuideError> {
++    // Debug fault injection must observe the exact original candidate order.
++    #[cfg(debug_assertions)]
++    if guide.scratch.failure.is_some() {
++        return guide.filter_candidates(candidates);
++    }
++    let Some(revision) = guide.revision.checked_add(candidates.len() as u64) else {
++        return guide.filter_candidates(candidates);
++    };
++    let root = guide.mark();
++    let equality_limit = guide.scratch.equality_limit;
++    let starting_checks = guide.scratch.equality_checks;
++    // Some(MAX), rather than None: native history counts only under Some(limit).
++    guide.scratch.equality_limit = Some(usize::MAX);
++    guide.scratch.equality_checks = 0;
++    let attempt = batch_lcp_attempt(guide, &candidates, branch);
++    // A restoration error is native-fatal; never continue from poisoned state.
++    guide.restore(root)?;
++    guide.scratch.equality_limit = equality_limit;
++    guide.scratch.equality_checks = starting_checks;
++    if let Ok((output, logical_checks)) = attempt {
++        if let Some(charged) = starting_checks.checked_add(logical_checks) {
++            if equality_limit.is_none_or(|limit| charged <= limit) {
++                guide.scratch.equality_checks = charged;
++                guide.revision = revision; // exactly one bump per native probe.
++                return Ok(output);
++            }
++        }
++    }
++    // Resource/error frontier or binding logical budget: replay the original
++    // sequence, reproducing its first error, requested count and revision.
++    guide.filter_candidates(candidates)
++}
++// Cache one Arc<BranchLcpPlan> with the SAME DFA-row key as sorted_candidate_row.
++// Build only after rows/order validation. Charge cold build + all Vec capacities.
++// Replace only the old marks/previous/denied traversal with plan.walk(...).
++// Keep original validation, EOS loop, logical bill summation and fallback wrapper.
++
++#[derive(Debug)]
++pub(crate) struct BranchLcpPlan {
++    order: std::sync::Arc<[usize]>,
++    incoming: Vec<usize>,                 // LCP with preceding sorted leaf
++    future: Vec<usize>,                   // head of future branch ancestor list
++    links: Vec<(usize, usize)>,           // (depth, shallower parent); 0=root
++}
++impl BranchLcpPlan {
++    pub(crate) fn payload_bytes(&self) -> usize {
++        (self.incoming.capacity()+self.future.capacity())*std::mem::size_of::<usize>()
++            +self.links.capacity()*std::mem::size_of::<(usize,usize)>()
++    }
++    fn build(rows: &[(usize, &[u8])], order: std::sync::Arc<[usize]>)
++        -> Result<Self, GuideError>
++    {
++        let n = order.len();
++        let mut incoming = batch_reserved(n)?;
++        incoming.resize(n, 0);
++        for k in 1..n {
++            incoming[k] = rows[order[k - 1]].1.iter().zip(rows[order[k]].1)
++                .take_while(|(a, b)| a == b).count();
++        }
++        let mut future = batch_reserved(n)?;
++        future.resize(n, 0);
++        let mut links = batch_reserved(n.saturating_add(1))?;
++        links.push((0, 0));
++        for k in (0..n.saturating_sub(1)).rev() {
++            let depth = incoming[k + 1];
++            let mut parent = future[k + 1];
++            while parent != 0 && links[parent].0 >= depth {
++                parent = links[parent].1;
++            }
++            if depth != 0 {
++                future[k] = links.len();
++                links.push((depth, parent));
++            }
++        }
++        Ok(Self { order, incoming, future, links })
++    }
++
++    fn walk(&self, guide: &mut Guide, rows: &[(usize, &[u8])],
++        allowed: &mut [bool], charges: &mut [usize]) -> Result<(), GuideError>
++    {
++        let max_depth = rows.iter().map(|r| r.1.len()).max().unwrap_or(0);
++        let mut marks = batch_reserved(max_depth.saturating_add(1))?;
++        let mut wanted = batch_reserved(max_depth.saturating_add(1))?;
++        marks.push((0_usize, guide.mark(), guide.scratch.equality_checks));
++        let mut denied: Option<usize> = None;
++        for (k, &index) in self.order.iter().enumerate() {
++            let (position, bytes) = rows[index];
++            let common = self.incoming[k];
++            // A denied semantic prefix rejects its entire sorted subtree. There
++            // need not be a mark at common: traversal never reached that depth.
++            if denied.is_some_and(|depth| depth <= common) {
++                allowed[position] = false;
++                charges[position] = guide.scratch.equality_checks;
++                continue;
++            }
++            while marks.last().unwrap().0 > common { marks.pop(); }
++            let &(depth, mark, checks) = marks.last().unwrap();
++            debug_assert_eq!(depth, common); // future-LCP ancestor invariant
++            guide.restore(mark)?;
++            guide.scratch.equality_checks = checks;
++            denied = None;
++            wanted.clear();
++            let mut link = self.future[k];
++            while self.links[link].0 > common {
++                wanted.push(self.links[link].0);
++                link = self.links[link].1;
++            }
++            wanted.reverse();
++            let mut next = 0;
++            for (offset, &byte) in bytes.iter().enumerate().skip(common) {
++                let decision = batch_semantic_byte(guide, byte)?;
++                let depth = offset + 1;
++                if wanted.get(next) == Some(&depth) {
++                    marks.push((depth, guide.mark(), guide.scratch.equality_checks));
++                    next += 1;
++                }
++                if matches!(decision, ProbeDecision::Deny(_)) {
++                    denied = Some(depth);
++                    break;
++                }
++            }
++            allowed[position] = denied.is_none();
++            charges[position] = guide.scratch.equality_checks;
++        }
++        Ok(())
++    }
++}
++
++// Why all future ancestors survive: for a sorted leaf k and any later leaf j,
++// LCP(k,j)=min(incoming[k+1..=j]). The right-to-left monotone links represent
++// precisely those distinct running minima. Mark only these depths while first
++// traversing the edge; inherited shallower marks remain until the subtree ends.
++// Tokens/aliases that end at an internal node therefore work without finalizing
++// JSON, and identical-byte aliases receive identical per-leaf equality bills.
++// Denied subtrees keep their first denial's bill; leaving one restores an older
++// live ancestor. Any error still bubbles to the unchanged native-order fallback.
++// No byte semantics, equality logic, token finalization, caps, revisions or real
++// advance changes belong in this ordinary control. Mask-global logical billing
++// remains in the existing wrapper, including charged aliases and EOS.

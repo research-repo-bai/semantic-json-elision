@@ -1,0 +1,29 @@
+{
+  "files": {
+    ".gitignore": "cc81ec15b3117594eef2159b39056bf1b102a424ebe1129a85650439c204e236",
+    "Cargo.lock": "19c3ccd22f2ca6673038d2ed194f7a14d9b307980badaa1da3809915531ad69e",
+    "Cargo.toml": "686c0614db8350c1c2309346be4c4c955dce074f140338c19571ca68e9b9df7e",
+    "LICENSE": "f71078ee8aaa3d5670488756f1993b9de3ae64c9546a0232ebbbdd595c5375d7",
+    "NOTICE": "5f743fc51b69a3aacbe38135a17c6733e16c15d69d2fe411a9fcc4577e59a000",
+    "README.md": "45d32c3b748b8f80359e780d59202c7ff2519d20e43047b113249fa72c52e06e",
+    "code/api_checks.rs": "854a06ed173e81005275b149804d60503012f7ef57799b534e9b5bb1a8685ccd",
+    "code/cpu.py": "a9a09620c4e3abdec629e7de72581113e81f408f615babdd45c9abdedf968f2b",
+    "code/maskforge.patch": "c7fd63e216fa755ed2f47d73c290f11843b90f7ac8c677fdfaa8af1beb91664f",
+    "code/maskforge.rs": "53cbbf08bd3951912a55743ed299c94256088b22d315bdfdcbe68f1866a361d9",
+    "code/metal.py": "74332acbed7411943e9650d530b88dc0f948bc4b649a8996afd4f62c8bb8c535",
+    "code/metal_requests.py": "8cd1e6867b289cf44cfbccd81e27c29f948c04caf5e8d27ba70728f2a5d827f0",
+    "code/oc-sidememory.patch": "dcc6193141d789ccd748201c71f3c000b044a37e3bd3e9a00ce9a21e7843b038",
+    "code/oc.rs": "2e6d4afe5ab33151028455c310c525629ca8dc368575c2cfe2858e22d0bac918",
+    "code/relations.rs": "be9e269a5fc00267d7f305d375fe8980916ddf734dae7f6ba6ca00f6a47c4ad1",
+    "code/relations_cpu.py": "8f3280b4aff57db8ae94c58386f35a6a37cb92c1447dabd1451f4c62364749ce",
+    "code/requests.py": "a4281a57f66c2c0a23e857844fd8bc02720907e355e6e14271bca37ed0a3b27e",
+    "code/runtime.rs": "0a8488d2fa10018ad2cff9fe4ade6980d137fa7083f3c68df06d95404cb216a0",
+    "code/state_cost.rs": "61a6f7a8852ac91296e59a68c6ab7014555f1e2f46df5c6773d68d258cdbbd28",
+    "data/environment.json": "7e9acbbea20a4f974d485ef9603fe8b992bbc739b3c84ace62aa1f72d4b6c839",
+    "data/expected.json": "c2b3e06c9250195788aa4cde2e0c6a0801cc4831ef7de41381fe391d94239a95",
+    "data/inputs.json.gz": "1754bbe11750aeb33c4059a2fa94244f7598eca1d4b0425ff79a56a021aa6710",
+    "data/measurements.json.gz": "23f0f390d4c0fa32fb8d44567819f3d47c621cec60467ae60f45332d732d5c30",
+    "data/vocabularies.json.gz": "6e6ed1f014e7224df662053375b465f96cfe53e3fb44350b775b501e9b5d52e5",
+    "reproduce.py": "6be04935d325302606edadb270b5ff52183f07794a8d436b57435c0636d2c413"
+  }
+}
